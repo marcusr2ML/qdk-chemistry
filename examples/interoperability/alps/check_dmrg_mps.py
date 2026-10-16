@@ -28,13 +28,8 @@ import numpy as np
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 
-from qdk_alps_dmrg import (
-    integrals,
-    mps_to_dense,
-    mps_to_wavefunction,
-    run_dmrg,
-    truncated_hamiltonian,
-)
+import qdk_alps_dmrg  # noqa: F401  registers "alps_dmrg"
+from qdk_alps_dmrg import integrals, mps_to_dense, truncated_hamiltonian
 from qdk_chemistry.algorithms import create
 from qdk_chemistry.data import Element, LatticeGraph, Structure
 from qdk_chemistry.utils.model_hamiltonians import (
@@ -152,6 +147,9 @@ def cases():
 
 def main():
     casci = create("multi_configuration_calculator")
+    dmrg = create(
+        "multi_configuration_calculator", "alps_dmrg", max_states=256, sweeps=8
+    )
     print(
         f"{'case':18}{'dropped':>8}{'E_dmrg':>16}{'E_trunc':>16}{'|dE|':>9}"
         f"{'|d<H>|':>9}{'E_casci':>16}{'|dE|':>9}{'|<CI|MPS>|':>14}{'E_full':>16}{'trunc err':>11}"
@@ -160,7 +158,8 @@ def main():
     bad = 0
     for label, ham, (na, nb) in cases():
         h1, g, core = integrals(ham)
-        res = run_dmrg(ham, na, nb, maxstates=256, sweeps=8)
+        _, wf = dmrg.run(ham, na, nb)  # DMRG on the truncated H
+        res = dmrg.last_result  # its MPS
         ham_t = truncated_hamiltonian(ham)
         assert np.array_equal(integrals(ham_t)[1], truncate(g))
 
@@ -174,7 +173,6 @@ def main():
 
         e_ci, wf_ci = casci.run(ham_t, na, nb)
         e_full, _ = casci.run(ham, na, nb)
-        wf = mps_to_wavefunction(res, ham.get_orbitals())
         ci = dict(
             zip(
                 (d.to_string() for d in wf_ci.get_active_determinants()),

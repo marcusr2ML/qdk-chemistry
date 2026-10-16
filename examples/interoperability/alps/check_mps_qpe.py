@@ -34,12 +34,9 @@ from qiskit.quantum_info import Statevector
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 
+import qdk_alps_dmrg  # noqa: F401  registers "alps_dmrg"
 from check_dmrg_mps import molecule
-from qdk_alps_dmrg import (
-    mps_to_wavefunction,
-    run_dmrg,
-    truncated_hamiltonian,
-)
+from qdk_alps_dmrg import truncated_hamiltonian
 from qdk_chemistry.algorithms import create
 from qdk_chemistry.data import AlgorithmRef, Element, MajoranaMapping
 
@@ -96,6 +93,9 @@ def cases():
 
 def main():
     casci = create("multi_configuration_calculator")
+    dmrg = create(
+        "multi_configuration_calculator", "alps_dmrg", max_states=256, sweeps=8
+    )
     mapper = create("qubit_mapper", "qdk")
     bad = 0
     for label, ham, (na, nb) in cases():
@@ -103,9 +103,10 @@ def main():
         core = ham.get_core_energy()
         jw = MajoranaMapping.jordan_wigner(2 * n)
 
-        res = run_dmrg(ham, na, nb, maxstates=256, sweeps=8)
+        _, wf_mps = dmrg.run(ham, na, nb)  # DMRG on the truncated H
+        res = dmrg.last_result
         e_ci, wf_ci = casci.run(ham, na, nb)  # full H, not truncated
-        circ, psi = statevector(mps_to_wavefunction(res, ham.get_orbitals()))
+        circ, psi = statevector(wf_mps)
         _, phi_ci = statevector(wf_ci)
 
         qh_full = mapper.run(ham, jw)

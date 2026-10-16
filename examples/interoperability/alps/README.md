@@ -1,17 +1,21 @@
 # QDK/Chemistry → ALPS DMRG
 
-Hands a QDK molecular-orbital Hamiltonian to the [ALPS](https://github.com/ALPSim/ALPS) `dmrg` application and reads back the ground state as a matrix product state (MPS).
+Hands a QDK molecular-orbital Hamiltonian to the [ALPS](https://github.com/ALPSim/ALPS) `dmrg` application and reads back the ground state as a matrix product state (MPS). Importing `qdk_alps_dmrg` registers `alps_dmrg` as a QDK multi-configuration calculator, used like QDK's own CASCI:
 
 ```python
-from qdk_alps_dmrg import run_dmrg, mps_to_wavefunction
+import qdk_alps_dmrg                      # registers "alps_dmrg"
+from qdk_chemistry.algorithms import create
 
-res = run_dmrg(hamiltonian, n_alpha, n_beta, maxstates=256, sweeps=8)
-res.energy        # DMRG energy, core energy included
+dmrg = create("multi_configuration_calculator", "alps_dmrg", max_states=256, sweeps=8)
+energy, wavefunction = dmrg.run(hamiltonian, n_alpha, n_beta)
+
+res = dmrg.last_result
 res.mps           # [A_0, ..., A_{L-1}], A_i[left bond, local state, right bond]
 res.site_basis    # Nup / Ndown of each local state, per site type
 res.dropped       # the (pq|rs) elements that were truncated
-wf = mps_to_wavefunction(res, hamiltonian.get_orbitals())   # QDK Wavefunction, small L only
 ```
+
+Settings: `max_states`, `sweeps`, `lanczos_tolerance` (default 1e-12). The returned `wavefunction` is the MPS expanded in determinants, so it suits small active spaces.
 
 ## How the Hamiltonian is mapped
 
@@ -29,7 +33,7 @@ Two-body elements over three or four distinct orbitals are **dropped** and liste
 - From a build tree rather than an install: `ALPS_XML_PATH=<ALPS source>/src/alps/resources`.
 - `h5py`; `qiskit` for `check_mps_qpe.py`.
 
-[`TESTING_GUIDE.pdf`](TESTING_GUIDE.pdf) walks through the ALPS build, the Python setup and both checks step by step, with expected output.
+[`TESTING_GUIDE.pdf`](TESTING_GUIDE.pdf) walks through the ALPS build, the Python setup and both checks step by step, with expected output. [`QDK_ALPS_DMRG_DECK.pdf`](QDK_ALPS_DMRG_DECK.pdf) is a short slide overview of the pipeline and its results.
 
 ## Checks
 

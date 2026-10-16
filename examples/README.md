@@ -120,3 +120,4 @@ The [`interoperability/alps`](interoperability/alps/) directory contains example
 - [`check_dmrg_mps.py`](interoperability/alps/check_dmrg_mps.py): Checks the DMRG energy and MPS against exact diagonalization and QDK CASCI.
 - [`check_mps_qpe.py`](interoperability/alps/check_mps_qpe.py): Loads the MPS into a quantum circuit and recovers the full-Hamiltonian CASCI energy with phase estimation.
 - [`TESTING_GUIDE.pdf`](interoperability/alps/TESTING_GUIDE.pdf): Step-by-step guide to building ALPS and running both checks.
+- [`QDK_ALPS_DMRG_DECK.pdf`](interoperability/alps/QDK_ALPS_DMRG_DECK.pdf): Slide overview of the pipeline and its results.

@@ -5,12 +5,21 @@
 
 """QDK MO Hamiltonian -> ALPS dmrg -> matrix product state.
 
-    from qdk_alps_dmrg import run_dmrg
-    res = run_dmrg(ham, n_alpha, n_beta, maxstates=64, sweeps=6)
-    res.energy          # DMRG energy, core energy included
+Importing this module registers ``alps_dmrg`` as a QDK multi-configuration
+calculator, used exactly like QDK's own CASCI:
+
+    import qdk_alps_dmrg
+    from qdk_chemistry.algorithms import create
+
+    dmrg = create("multi_configuration_calculator", "alps_dmrg", max_states=256)
+    energy, wavefunction = dmrg.run(hamiltonian, n_alpha, n_beta)
+
+    res = dmrg.last_result
     res.mps             # [A_0, ..., A_{L-1}], A_i[left bond, local state, right bond]
     res.site_basis      # {site type: {"Nup": [...], "Ndown": [...]}} per local state
     res.dropped         # the (pq|rs) elements that were truncated
+
+Settings: ``max_states``, ``sweeps``, ``lanczos_tolerance``.
 
 Each MO is one ALPS site, in the order QDK hands them in, so the MPS runs
 over the MOs. The lattice is built from the integrals:
@@ -415,3 +424,70 @@ def mps_to_wavefunction(res, orbitals, cutoff=1e-12):
     if vec[int(np.argmax(np.abs(vec)))] < 0:
         vec = -vec
     return Wavefunction(StateVectorContainer(vec.reshape(-1, 1), dets, orbitals))
+
+
+# ------------------------------------------------------------ QDK registration
+
+from qdk_chemistry.algorithms import (
+    MultiConfigurationCalculator,
+    available,
+    register,
+)
+from qdk_chemistry.data import Settings
+
+
+class AlpsDmrgSettings(Settings):
+    """Settings for the ``alps_dmrg`` multi-configuration calculator."""
+
+    def __init__(self):
+        super().__init__()
+        self._set_default(
+            "max_states", "int", 256, "DMRG states kept per block (ALPS MAXSTATES)."
+        )
+        self._set_default(
+            "sweeps", "int", 8, "Number of finite-system sweeps (ALPS SWEEPS)."
+        )
+        self._set_default(
+            "lanczos_tolerance",
+            "double",
+            1e-12,
+            "Eigensolver tolerance; ALPS's own default of 1e-7 leaves ~1e-9 Eh on small systems.",
+        )
+
+
+class AlpsDmrgCalculator(MultiConfigurationCalculator):
+    """ALPS dmrg behind QDK's MultiConfigurationCalculator interface.
+
+    Solves the truncated Hamiltonian (see ``run_dmrg``) and returns the MPS as
+    a determinant-expansion Wavefunction, so it suits small active spaces. The
+    MPS itself is kept on ``last_result``.
+    """
+
+    def __init__(self):
+        super().__init__()
+        self._settings = AlpsDmrgSettings()
+        self.last_result: DmrgResult | None = None
+
+    def name(self) -> str:
+        return "alps_dmrg"
+
+    def _run_impl(self, hamiltonian, n_active_alpha_electrons, n_active_beta_electrons):
+        res = run_dmrg(
+            hamiltonian,
+            n_active_alpha_electrons,
+            n_active_beta_electrons,
+            maxstates=self._settings["max_states"],
+            sweeps=self._settings["sweeps"],
+            lanczos_tol=self._settings["lanczos_tolerance"],
+        )
+        self.last_result = res
+        return res.energy, mps_to_wavefunction(res, hamiltonian.get_orbitals())
+
+
+def load() -> None:
+    """Register `alps_dmrg`. Idempotent; safe to call more than once."""
+    if "alps_dmrg" not in available("multi_configuration_calculator"):
+        register(lambda: AlpsDmrgCalculator())
+
+
+load()
