@@ -15,7 +15,7 @@ res.site_basis    # Nup / Ndown of each local state, per site type
 res.dropped       # the (pq|rs) elements that were truncated
 ```
 
-Settings: `max_states`, `sweeps`, `lanczos_tolerance` (default 1e-12). The returned `wavefunction` is the MPS expanded in determinants, so it suits small active spaces.
+Settings: `max_states`, `sweeps`, `lanczos_tolerance` (default 1e-12), `dropped_terms` (`"drop"` or `"fold"`, see below). The returned `wavefunction` is the MPS expanded in determinants, so it suits small active spaces.
 
 ## How the Hamiltonian is mapped
 
@@ -25,6 +25,8 @@ Each MO is one ALPS site, in QDK's orbital order, and the lattice is built from 
 - one edge per orbital pair with a nonzero h<sub>pq</sub> or two-body element over exactly those two orbitals (density, exchange, pair hopping, correlated hopping), each edge its own bond type with numeric coefficients.
 
 Two-body elements over three or four distinct orbitals are **dropped** and listed in `res.dropped`. `truncated_hamiltonian(hamiltonian)` returns the same truncation as a QDK `Hamiltonian`, so QDK solvers can be run on exactly what DMRG solved.
+
+With `dropped_terms="fold"` they are instead replaced by their Hartree-Fock mean field, which is one-body and so fits on the lattice; `folded_hamiltonian(hamiltonian, n_alpha, n_beta)` is the corresponding QDK `Hamiltonian`. Folding is most effective in localized orbitals (e.g. QDK's `qdk_pipek_mezey` localizer), where the dropped elements are small.
 
 ## Requirements
 
@@ -41,8 +43,14 @@ Two-body elements over three or four distinct orbitals are **dropped** and liste
 export ALPS_BIN=<ALPS build>/bin ALPS_XML_PATH=<ALPS source>/src/alps/resources
 python check_dmrg_mps.py     # about 1 minute
 python check_mps_qpe.py      # about 22 minutes
+python check_dmrg_fold.py    # about 2 minutes
+python check_qpe_scaled.py   # about 2.5 hours
 ```
 
 For a Hubbard chain and STO-3G H<sub>4</sub>, LiH, H<sub>6</sub> and H<sub>8</sub>, [`check_dmrg_mps.py`](check_dmrg_mps.py) compares the DMRG energy and the saved MPS against dense exact diagonalization and QDK CASCI of the truncated Hamiltonian, and reports the truncation error against CASCI of the full Hamiltonian.
 
 For STO-3G H<sub>4</sub> at two bond lengths, [`check_mps_qpe.py`](check_mps_qpe.py) prepares the MPS as a QDK circuit and runs iterative QPE with the full Jordan-Wigner Hamiltonian. The QPE energy matches QDK CASCI of the full Hamiltonian to within one phase bin, not the DMRG energy of the truncated one.
+
+[`check_dmrg_fold.py`](check_dmrg_fold.py) compares dropping and folding in canonical and Pipek-Mezey orbitals: the DMRG error against full CASCI and the overlap of the MPS with the full ground state.
+
+[`check_qpe_scaled.py`](check_qpe_scaled.py) runs QPE on H<sub>λ</sub> = H<sub>trunc</sub> + λ·(3/4-orbital terms), λ = 0.1, from the MPS of H<sub>trunc</sub>: a nearby target with overlap ≈ 0.999, still several phase bins from the DMRG energy. Every run lands within one bin of CASCI(H<sub>λ</sub>) (14 bits, 2 Trotter divisions).

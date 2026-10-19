@@ -19,7 +19,8 @@ calculator, used exactly like QDK's own CASCI:
     res.site_basis      # {site type: {"Nup": [...], "Ndown": [...]}} per local state
     res.dropped         # the (pq|rs) elements that were truncated
 
-Settings: ``max_states``, ``sweeps``, ``lanczos_tolerance``.
+Settings: ``max_states``, ``sweeps``, ``lanczos_tolerance``, ``dropped_terms``
+(``"drop"``, or ``"fold"`` for ``folded_hamiltonian``).
 
 Each MO is one ALPS site, in the order QDK hands them in, so the MPS runs
 over the MOs. The lattice is built from the integrals:
@@ -149,15 +150,19 @@ def truncated_hamiltonian(ham):
     Same integrals with every (pq|rs) over 3 or 4 distinct orbitals zeroed, so
     QDK's own solvers (CASCI, ...) can be run on exactly what DMRG solved.
     """
-    from qdk_chemistry.data import CanonicalFourCenterHamiltonianContainer, Hamiltonian
-
     h1, g, core = integrals(ham)
-    n = h1.shape[0]
     p, q, r, s = np.indices(g.shape)
     distinct = (
         (p != q).astype(int) + (r != p) * (r != q) + (s != p) * (s != q) * (s != r)
     ) + 1
     g = np.where(distinct > 2, 0.0, g)
+    return _rebuild(ham, h1, g, core)
+
+
+def _rebuild(ham, h1, g, core):
+    from qdk_chemistry.data import CanonicalFourCenterHamiltonianContainer, Hamiltonian
+
+    n = h1.shape[0]
     fock = (
         np.asarray(ham.get_inactive_fock_matrix()[0], dtype=float)
         if ham.has_inactive_fock_matrix()
@@ -170,6 +175,47 @@ def truncated_hamiltonian(ham):
             h1, g.reshape(-1), ham.get_orbitals(), core, fock
         )
     )
+
+
+def rhf_density(h1, g, n_occ, max_iter=500, tol=1e-12):
+    """Closed-shell HF 1-RDM (spin-summed) in the Hamiltonian's own orbital basis."""
+    _, c = np.linalg.eigh(h1)
+    gamma = 2 * c[:, :n_occ] @ c[:, :n_occ].T
+    for _ in range(max_iter):
+        f = (
+            h1
+            + np.einsum("pqrs,rs->pq", g, gamma)
+            - 0.5 * np.einsum("psrq,rs->pq", g, gamma)
+        )
+        _, c = np.linalg.eigh(f)
+        new = 2 * c[:, :n_occ] @ c[:, :n_occ].T
+        if np.max(np.abs(new - gamma)) < tol:
+            return new
+        gamma = 0.5 * (gamma + new)
+    raise RuntimeError("RHF in the MO basis did not converge")
+
+
+def folded_hamiltonian(ham, n_alpha, n_beta):
+    """Truncated Hamiltonian with the dropped elements folded in at mean field.
+
+    The (pq|rs) over 3 or 4 distinct orbitals, D, are replaced by their
+    decoupling about the HF density gamma (spin-summed, in this basis):
+
+        F_pq = sum_rs D_pqrs gamma_rs - 1/2 sum_rs D_psrq gamma_rs
+        D   -> sum_pq F_pq E_pq - 1/2 sum_pq gamma_pq F_pq
+
+    One-body terms touch at most 2 orbitals, so DMRG takes the result as is,
+    and <HF|H_folded|HF> = <HF|H_full|HF>. Most effective in localized
+    orbitals, where D is small.
+    """
+    if n_alpha != n_beta:
+        raise NotImplementedError("folding is closed-shell only (n_alpha == n_beta)")
+    h1, g, core = integrals(ham)
+    g_trunc = np.asarray(integrals(truncated_hamiltonian(ham))[1])
+    d = g - g_trunc
+    gamma = rhf_density(h1, g, int(n_alpha))
+    f = np.einsum("pqrs,rs->pq", d, gamma) - 0.5 * np.einsum("psrq,rs->pq", d, gamma)
+    return _rebuild(ham, h1 + f, g_trunc, core - 0.5 * float(np.sum(gamma * f)))
 
 
 def _two_body_term(sites, elements):
@@ -453,6 +499,13 @@ class AlpsDmrgSettings(Settings):
             1e-12,
             "Eigensolver tolerance; ALPS's own default of 1e-7 leaves ~1e-9 Eh on small systems.",
         )
+        self._set_default(
+            "dropped_terms",
+            "string",
+            "drop",
+            "3/4-orbital (pq|rs): 'drop' deletes them, 'fold' adds their HF "
+            "mean field as one-body terms (see folded_hamiltonian).",
+        )
 
 
 class AlpsDmrgCalculator(MultiConfigurationCalculator):
@@ -472,14 +525,26 @@ class AlpsDmrgCalculator(MultiConfigurationCalculator):
         return "alps_dmrg"
 
     def _run_impl(self, hamiltonian, n_active_alpha_electrons, n_active_beta_electrons):
+        mode = self._settings["dropped_terms"]
+        if mode not in ("drop", "fold"):
+            raise ValueError(f"dropped_terms must be 'drop' or 'fold', not {mode!r}")
+        solved = (
+            folded_hamiltonian(
+                hamiltonian, n_active_alpha_electrons, n_active_beta_electrons
+            )
+            if mode == "fold"
+            else hamiltonian
+        )
         res = run_dmrg(
-            hamiltonian,
+            solved,
             n_active_alpha_electrons,
             n_active_beta_electrons,
             maxstates=self._settings["max_states"],
             sweeps=self._settings["sweeps"],
             lanczos_tol=self._settings["lanczos_tolerance"],
         )
+        if mode == "fold":  # the folded elements, not dropped from the energy
+            res.dropped = split_by_arity(integrals(hamiltonian)[1])[1]
         self.last_result = res
         return res.energy, mps_to_wavefunction(res, hamiltonian.get_orbitals())
 
