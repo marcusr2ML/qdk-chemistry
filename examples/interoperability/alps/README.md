@@ -15,11 +15,11 @@ res.site_basis    # Nup / Ndown of each local state, per site type
 res.dropped       # the (pq|rs) elements that were truncated
 ```
 
-Settings: `max_states`, `sweeps`, `lanczos_tolerance` (default 1e-12), `dropped_terms` (`"drop"` or `"fold"`, see below). The returned `wavefunction` is the MPS expanded in determinants, so it suits small active spaces.
+Settings: `max_states`, `sweeps`, `lanczos_tolerance` (default 1e-12), `dropped_terms` (`"drop"` or `"fold"`, see below), `orbital_order` (`"given"` or `"fiedler"`, see below). The returned `wavefunction` is the MPS expanded in determinants, so it suits small active spaces.
 
 ## How the Hamiltonian is mapped
 
-Each MO is one ALPS site, in QDK's orbital order, and the lattice is built from the integrals:
+Each MO is one ALPS site, by default in QDK's orbital order. With `orbital_order="fiedler"` the sites follow `fiedler_order(hamiltonian)`: orbitals sorted by the Fiedler vector of the exchange graph K<sub>pq</sub> = |(pq|qp)|, which puts strongly coupled orbitals next to each other on the DMRG chain. The returned wavefunction is always in QDK's orbital order. The lattice is built from the integrals:
 
 - one vertex type per orbital, carrying h<sub>pp</sub> and (pp|pp);
 - one edge per orbital pair with a nonzero h<sub>pq</sub> or two-body element over exactly those two orbitals (density, exchange, pair hopping, correlated hopping), each edge its own bond type with numeric coefficients.
@@ -44,6 +44,7 @@ export ALPS_BIN=<ALPS build>/bin ALPS_XML_PATH=<ALPS source>/src/alps/resources
 python check_dmrg_mps.py     # about 1 minute
 python check_mps_qpe.py      # about 22 minutes
 python check_dmrg_fold.py    # about 2 minutes
+python check_dmrg_order.py   # about 7 minutes
 python check_qpe_scaled.py   # about 2.5 hours
 ```
 
@@ -52,5 +53,7 @@ For a Hubbard chain and STO-3G H<sub>4</sub>, LiH, H<sub>6</sub> and H<sub>8</su
 For STO-3G H<sub>4</sub> at two bond lengths, [`check_mps_qpe.py`](check_mps_qpe.py) prepares the MPS as a QDK circuit and runs iterative QPE with the full Jordan-Wigner Hamiltonian. The QPE energy matches QDK CASCI of the full Hamiltonian to within one phase bin, not the DMRG energy of the truncated one.
 
 [`check_dmrg_fold.py`](check_dmrg_fold.py) compares dropping and folding in canonical and Pipek-Mezey orbitals: the DMRG error against full CASCI and the overlap of the MPS with the full ground state.
+
+[`check_dmrg_order.py`](check_dmrg_order.py) runs H<sub>8</sub> and H<sub>10</sub> chains in canonical and Pipek-Mezey orbitals with both orders. Without truncation both reproduce CASCI with overlap 1; at MAXSTATES 16-32 in localized orbitals the Fiedler order cuts the DMRG error from 0.26-0.51 Eh to 3e-5-1.3e-3 Eh.
 
 [`check_qpe_scaled.py`](check_qpe_scaled.py) runs QPE on H<sub>λ</sub> = H<sub>trunc</sub> + λ·(3/4-orbital terms), λ = 0.1, from the MPS of H<sub>trunc</sub>: a nearby target with overlap ≈ 0.999, still several phase bins from the DMRG energy. Every run lands within one bin of CASCI(H<sub>λ</sub>) (14 bits, 2 Trotter divisions).

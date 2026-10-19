@@ -20,10 +20,14 @@ calculator, used exactly like QDK's own CASCI:
     res.dropped         # the (pq|rs) elements that were truncated
 
 Settings: ``max_states``, ``sweeps``, ``lanczos_tolerance``, ``dropped_terms``
-(``"drop"``, or ``"fold"`` for ``folded_hamiltonian``).
+(``"drop"``, or ``"fold"`` for ``folded_hamiltonian``), ``orbital_order``
+(``"given"``, or ``"fiedler"`` for ``fiedler_order``).
 
-Each MO is one ALPS site, in the order QDK hands them in, so the MPS runs
-over the MOs. The lattice is built from the integrals:
+Each MO is one ALPS site, by default in the order QDK hands them in, so the
+MPS runs over the MOs. ``orbital_order="fiedler"`` puts strongly coupled
+orbitals next to each other on the DMRG chain instead; the returned
+Wavefunction is always in QDK's orbital order. The lattice is built from the
+integrals:
 
 * one vertex type per orbital, with SITETERM  h_pp n + (pp|pp) n_up n_down;
 * one edge per orbital pair with a nonzero h_pq or two-body element over
@@ -90,6 +94,7 @@ class DmrgResult:
     site_type: list
     dropped: list = field(default_factory=list)
     workdir: str | None = None
+    order: list | None = None  # site i holds orbital order[i]; None = identity
 
 
 def _tool(name):
@@ -175,6 +180,34 @@ def _rebuild(ham, h1, g, core):
             h1, g.reshape(-1), ham.get_orbitals(), core, fock
         )
     )
+
+
+def fiedler_order(ham):
+    """DMRG site order from the Fiedler vector of the exchange graph.
+
+    Orbitals are graph nodes with weights K_pq = |(pq|qp)|; sorting by the
+    Fiedler vector (eigenvector of the second-smallest eigenvalue of the graph
+    Laplacian) places strongly coupled orbitals close together on the chain,
+    which lowers the entanglement DMRG has to carry across each cut. The
+    vector's sign is free; the chain is oriented to run with QDK's order where
+    the two agree (canonical orbitals come back unchanged, not reversed).
+    """
+    _, g, _ = integrals(ham)
+    k = np.abs(np.einsum("pqqp->pq", g))
+    np.fill_diagonal(k, 0.0)
+    _, v = np.linalg.eigh(np.diag(k.sum(axis=1)) - k)
+    order = np.argsort(v[:, 1], kind="stable")
+    sites = np.arange(len(order))
+    if np.dot(order - sites.mean(), sites - sites.mean()) < 0:
+        order = order[::-1]
+    return [int(p) for p in order]
+
+
+def reordered_hamiltonian(ham, order):
+    """``ham`` with orbital ``order[i]`` moved to position i (integrals only)."""
+    h1, g, core = integrals(ham)
+    o = np.asarray(order)
+    return _rebuild(ham, h1[np.ix_(o, o)], g[np.ix_(o, o, o, o)], core)
 
 
 def rhf_density(h1, g, n_occ, max_iter=500, tol=1e-12):
@@ -331,15 +364,28 @@ def run_dmrg(
     keep=False,
     lanczos_tol=1e-12,
     extra=None,
+    order=None,
 ):
     """Run ALPS dmrg with SAVE_MPS on the truncated Hamiltonian.
 
     ``lanczos_tol`` replaces dmtk's default of 1e-7, which leaves ~1e-9 Eh in
     the energy of small systems. ``extra`` adds further ALPS parameters.
+    ``order`` puts orbital ``order[i]`` on DMRG site i (e.g. ``fiedler_order``);
+    ``res.dropped`` stays in QDK's orbital indices.
     """
     tmp = workdir or tempfile.mkdtemp(prefix="alps_dmrg_")
+    if order is not None:
+        order = [int(p) for p in order]
+        if sorted(order) != list(range(len(order))):
+            raise ValueError(f"order must be a permutation of the orbitals: {order}")
     try:
-        params, dropped = write_inputs(ham, tmp)
+        params, dropped = write_inputs(
+            ham if order is None else reordered_hamiltonian(ham, order), tmp
+        )
+        if order is not None:
+            dropped = [
+                (order[p], order[q], order[r], order[s], v) for p, q, r, s, v in dropped
+            ]
         n = int(np.asarray(ham.get_one_body_integrals()[0]).shape[0])
         if n < 4:
             raise ValueError("SAVE_MPS needs at least 4 orbitals")
@@ -415,6 +461,7 @@ def run_dmrg(
             site_type,
             dropped,
             tmp if keep else None,
+            order,
         )
     finally:
         if not keep and workdir is None:
@@ -451,20 +498,43 @@ def blocked_sign(occ):
     return (-1) ** sum(sum(1 for a in alpha if a > b) for b in beta)
 
 
+def site_to_qdk(occ, order=None):
+    """(QDK occupation string, sign) for one ALPS configuration.
+
+    ``occ`` = (nup_0, ndn_0, nup_1, ...) per DMRG site, site i holding orbital
+    ``order[i]``. ALPS orders creation operators site-major (up, down per
+    site); QDK orders all alpha then all beta, each by orbital index. The sign
+    is the parity of that reordering; with ``order=None`` it is
+    ``blocked_sign``.
+    """
+    n = len(occ) // 2
+    order = list(range(n)) if order is None else order
+    chars = ["0"] * n
+    keys = []  # QDK mode index of each occupied mode, in ALPS order
+    for i in range(n):
+        up, dn = occ[2 * i], occ[2 * i + 1]
+        chars[order[i]] = {(0, 0): "0", (1, 0): "u", (0, 1): "d", (1, 1): "2"}[(up, dn)]
+        keys += [order[i]] * up + [n + order[i]] * dn
+    inversions = sum(
+        1
+        for a in range(len(keys))
+        for b in range(a + 1, len(keys))
+        if keys[a] > keys[b]
+    )
+    return "".join(chars), (-1) ** inversions
+
+
 def mps_to_wavefunction(res, orbitals, cutoff=1e-12):
     """MPS -> QDK Wavefunction (determinant expansion), for small L."""
     from qdk_chemistry.data import Configuration, StateVectorContainer, Wavefunction
 
-    occ_char = {(0, 0): "0", (1, 0): "u", (0, 1): "d", (1, 1): "2"}
     dets, coeffs = [], []
     for occ, c in mps_to_dense(res).items():
         if abs(c) < cutoff:
             continue
-        s = "".join(
-            occ_char[(occ[2 * p], occ[2 * p + 1])] for p in range(len(occ) // 2)
-        )
+        s, sign = site_to_qdk(occ, res.order)
         dets.append(Configuration.from_spin_half_string(s))
-        coeffs.append(blocked_sign(s) * c)
+        coeffs.append(sign * c)
     vec = np.asarray(coeffs)
     vec /= np.linalg.norm(vec)
     if vec[int(np.argmax(np.abs(vec)))] < 0:
@@ -506,6 +576,13 @@ class AlpsDmrgSettings(Settings):
             "3/4-orbital (pq|rs): 'drop' deletes them, 'fold' adds their HF "
             "mean field as one-body terms (see folded_hamiltonian).",
         )
+        self._set_default(
+            "orbital_order",
+            "string",
+            "given",
+            "DMRG site order: 'given' keeps QDK's orbital order, 'fiedler' "
+            "puts strongly coupled orbitals together (see fiedler_order).",
+        )
 
 
 class AlpsDmrgCalculator(MultiConfigurationCalculator):
@@ -528,6 +605,11 @@ class AlpsDmrgCalculator(MultiConfigurationCalculator):
         mode = self._settings["dropped_terms"]
         if mode not in ("drop", "fold"):
             raise ValueError(f"dropped_terms must be 'drop' or 'fold', not {mode!r}")
+        ordering = self._settings["orbital_order"]
+        if ordering not in ("given", "fiedler"):
+            raise ValueError(
+                f"orbital_order must be 'given' or 'fiedler', not {ordering!r}"
+            )
         solved = (
             folded_hamiltonian(
                 hamiltonian, n_active_alpha_electrons, n_active_beta_electrons
@@ -542,6 +624,7 @@ class AlpsDmrgCalculator(MultiConfigurationCalculator):
             maxstates=self._settings["max_states"],
             sweeps=self._settings["sweeps"],
             lanczos_tol=self._settings["lanczos_tolerance"],
+            order=fiedler_order(hamiltonian) if ordering == "fiedler" else None,
         )
         if mode == "fold":  # the folded elements, not dropped from the energy
             res.dropped = split_by_arity(integrals(hamiltonian)[1])[1]
