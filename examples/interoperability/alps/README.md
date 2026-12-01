@@ -40,6 +40,8 @@ The ALPS tensors are put in QDK's local basis order (0, ↑, ↓, ↑↓), then 
 
 Both steps matter for the state prep. Without them, Hubbard L=6 (3↑3↓, 10-bit rotations) never finished; with them it takes 46 s. Running `compression_report.py` produces the details (`ablation.py` makes the numbers it reads).
 
+[`QDK_PR_INTEGRATION_NOTES.pdf`](QDK_PR_INTEGRATION_NOTES.pdf) lists what this plugin had to add to use #814 and #540.
+
 ## Requirements
 
 - **qdk-chemistry** with `MPSContainer` and its sign convention ([microsoft/qdk-chemistry#814](https://github.com/microsoft/qdk-chemistry/pull/814)). The state-prep check and the examples also need [#540](https://github.com/microsoft/qdk-chemistry/pull/540) merged on top.
