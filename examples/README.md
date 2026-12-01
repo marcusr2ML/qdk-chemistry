@@ -36,7 +36,7 @@ The table below summarizes which [optional extras](https://github.com/microsoft/
 | `interoperability/qiskit/` | `pip install 'qdk-chemistry[qiskit-extras]'` |
 | `interoperability/openFermion/` | `pip install 'qdk-chemistry[openfermion-extras]'` |
 | `interoperability/rdkit/` | `pip install rdkit` |
-| `interoperability/alps/` | `pip install h5py`, plus an ALPS build (see its README) |
+| `interoperability/alps/` | `pip install h5py qiskit-aer matplotlib`, an ALPS build, and qdk-chemistry with #814 (+ #540) (see its README) |
 
 To install everything needed for all examples at once:
 
@@ -116,8 +116,7 @@ The [`interoperability/rdkit`](interoperability/rdkit/) directory contains examp
 
 The [`interoperability/alps`](interoperability/alps/) directory contains example programs demonstrating interoperability between QDK/Chemistry and [ALPS](https://github.com/ALPSim/ALPS), including:
 
-- [`qdk_alps_dmrg.py`](interoperability/alps/qdk_alps_dmrg.py): Hands a QDK molecular-orbital Hamiltonian to ALPS DMRG and returns the ground state as a matrix product state.
-- [`check_dmrg_mps.py`](interoperability/alps/check_dmrg_mps.py): Checks the DMRG energy and MPS against exact diagonalization and QDK CASCI.
-- [`check_mps_qpe.py`](interoperability/alps/check_mps_qpe.py): Loads the MPS into a quantum circuit and recovers the full-Hamiltonian CASCI energy with phase estimation.
-- [`TESTING_GUIDE.pdf`](interoperability/alps/TESTING_GUIDE.pdf): Step-by-step guide to building ALPS and running both checks.
+- [`qdk_alps_dmrg.py`](interoperability/alps/qdk_alps_dmrg.py): Hands a QDK molecular-orbital Hamiltonian (untruncated) to ALPS DMRG and returns the ground state as a QDK `MPSContainer`.
+- [`check_mps_state_prep.py`](interoperability/alps/check_mps_state_prep.py): Loads that MPS onto qubits with the `matrix_product_state` state prep and checks the prepared state.
+- [`ssh_edge_release.py`](interoperability/alps/ssh_edge_release.py): DMRG state → MPS state prep → Trotter time evolution of an SSH–Hubbard chain.
 - [`QDK_ALPS_DMRG_DECK.pdf`](interoperability/alps/QDK_ALPS_DMRG_DECK.pdf): Slide overview of the pipeline and its results.

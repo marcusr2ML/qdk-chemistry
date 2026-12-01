@@ -1,22 +1,17 @@
-# --------------------------------------------------------------------------------------------
-# Copyright (c) Microsoft Corporation. All rights reserved.
-# Licensed under the MIT License. See LICENSE.txt in the project root for license information.
-# --------------------------------------------------------------------------------------------
-
 """QDK MO Hamiltonian -> ALPS dmrg (SAVE_MPS) -> MPS, checked against dense ED.
 
-    ALPS_BIN=<ALPS build>/bin python check_dmrg_mps.py
+    python check_dmrg_mps.py   (needs MPSContainer, #751/#814)
 
 Per case:
   E_dmrg      dmrg's energy (+ E_core)
-  E_trunc     exact ground energy of the truncated Hamiltonian (3/4-orbital
-              (pq|rs) zeroed), dense Jordan-Wigner, independent of ALPS
+  E_trunc     exact ground energy of the full Hamiltonian (nothing is
+              truncated any more), dense Jordan-Wigner, independent of ALPS
   <H_trunc>   the saved MPS contracted and measured with that same dense
               matrix: checks the tensors and ALPS's fermion ordering, not just
               the energy dmrg printed
   E_casci     QDK macis CASCI on the same truncated Hamiltonian
-  |<CI|MPS>|  overlap of the MPS, converted to a QDK Wavefunction, with that
-              CASCI wavefunction
+  |<CI|MPS>|  res.wavefunction (QDK MPSContainer) .overlap() with that CASCI
+              wavefunction
   E_full      QDK CASCI on the full Hamiltonian, for the truncation error only
 """
 
@@ -26,23 +21,23 @@ import sys
 
 import numpy as np
 
-sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+_HERE = os.path.dirname(os.path.abspath(__file__))
+sys.path.insert(0, _HERE)
 
-import qdk_alps_dmrg  # noqa: F401  registers "alps_dmrg"
-from qdk_alps_dmrg import integrals, mps_to_dense, truncated_hamiltonian
-from qdk_chemistry.algorithms import create
-from qdk_chemistry.data import Element, LatticeGraph, Structure
-from qdk_chemistry.utils.model_hamiltonians import (
-    create_hubbard_hamiltonian,
-)
+from qdk_alps_dmrg import (integrals, mps_to_dense, run_dmrg,  # noqa: E402
+                           truncated_hamiltonian)
+from qdk_chemistry.algorithms import create                                      # noqa: E402
+from qdk_chemistry.data import Element, LatticeGraph, Structure                  # noqa: E402
+from qdk_chemistry.utils.model_hamiltonians import create_hubbard_hamiltonian    # noqa: E402
 
-ANG = 1.8897259886  # Bohr per Angstrom
+
+ANG = 1.8897259886                                     # Bohr per Angstrom
 
 
 def molecule(coords_ang, elements, charge=0, mult=1, basis="sto-3g"):
-    """SCF -> MO Hamiltonian over all orbitals."""
+    """QDK SCF + MO Hamiltonian, with the SCF report silenced."""
     s = Structure(np.asarray(coords_ang, float) * ANG, elements)
-    with open(os.devnull, "w") as null:  # SCF prints a report
+    with open(os.devnull, "w") as null:
         fd = os.dup(1)
         os.dup2(null.fileno(), 1)
         try:
@@ -66,12 +61,9 @@ def truncate(g):
 def dense_hamiltonian(h1, g, na, nb):
     """Sector matrix in modes 2p + spin (0 = up), JW order low mode first."""
     n = h1.shape[0]
-    states = [
-        s
-        for s in range(1 << 2 * n)
-        if (s & int("01" * n, 2)).bit_count() == na
-        and (s & int("10" * n, 2)).bit_count() == nb
-    ]
+    states = [s for s in range(1 << 2 * n)
+              if bin(s & int("01" * n, 2)).count("1") == na
+              and bin(s & int("10" * n, 2)).count("1") == nb]
     index = {s: i for i, s in enumerate(states)}
 
     def apply(ops, s):
@@ -79,7 +71,7 @@ def dense_hamiltonian(h1, g, na, nb):
         for dag, m in reversed(ops):
             if (s >> m) & 1 == dag:
                 return None, 0
-            if (s & ((1 << m) - 1)).bit_count() % 2:
+            if bin(s & ((1 << m) - 1)).count("1") % 2:
                 sign = -sign
             s ^= 1 << m
         return s, sign
@@ -96,15 +88,8 @@ def dense_hamiltonian(h1, g, na, nb):
             v = 0.5 * g[p, q, r, s_]
             for a in (0, 1):
                 for b in (0, 1):
-                    t, sg = apply(
-                        [
-                            (1, 2 * p + a),
-                            (1, 2 * r + b),
-                            (0, 2 * s_ + b),
-                            (0, 2 * q + a),
-                        ],
-                        s,
-                    )
+                    t, sg = apply([(1, 2 * p + a), (1, 2 * r + b),
+                                   (0, 2 * s_ + b), (0, 2 * q + a)], s)
                     if t is not None:
                         H[index[t], col] += v * sg
     return H, index
@@ -112,58 +97,28 @@ def dense_hamiltonian(h1, g, na, nb):
 
 def cases():
     H = Element.H
-    yield (
-        "Hubbard L=6 U=4",
-        create_hubbard_hamiltonian(
-            LatticeGraph.chain(6, periodic=False), 0.0, 1.0, 4.0
-        ),
-        (3, 3),
-    )
-    yield (
-        "H4 chain 0.9 A",
-        molecule([[0, 0, 0.9 * i] for i in range(4)], [H] * 4),
-        (2, 2),
-    )
-    yield (
-        "H4 chain 1.5 A",
-        molecule([[0, 0, 1.5 * i] for i in range(4)], [H] * 4),
-        (2, 2),
-    )
+    yield "Hubbard L=6 U=4", create_hubbard_hamiltonian(
+        LatticeGraph.chain(6, periodic=False), 0.0, 1.0, 4.0), (3, 3)
+    yield "H4 chain 0.9 A", molecule([[0, 0, 0.9 * i] for i in range(4)], [H] * 4), (2, 2)
+    yield "H4 chain 1.5 A", molecule([[0, 0, 1.5 * i] for i in range(4)], [H] * 4), (2, 2)
     yield "LiH 1.6 A", molecule([[0, 0, 0], [0, 0, 1.6]], [Element.Li, H]), (2, 2)
-    yield (
-        "H6 ring 1.0 A",
-        molecule(
-            [[np.cos(k * np.pi / 3), np.sin(k * np.pi / 3), 0] for k in range(6)],
-            [H] * 6,
-        ),
-        (3, 3),
-    )
-    yield (
-        "H8 chain 1.0 A",
-        molecule([[0, 0, 1.0 * i] for i in range(8)], [H] * 8),
-        (4, 4),
-    )
+    yield "H6 ring 1.0 A", molecule(
+        [[np.cos(k * np.pi / 3), np.sin(k * np.pi / 3), 0] for k in range(6)], [H] * 6), (3, 3)
+    yield "H8 chain 1.0 A", molecule([[0, 0, 1.0 * i] for i in range(8)], [H] * 8), (4, 4)
 
 
 def main():
     casci = create("multi_configuration_calculator")
-    dmrg = create(
-        "multi_configuration_calculator", "alps_dmrg", max_states=256, sweeps=8
-    )
-    print(
-        f"{'case':18}{'dropped':>8}{'E_dmrg':>16}{'E_trunc':>16}{'|dE|':>9}"
-        f"{'|d<H>|':>9}{'E_casci':>16}{'|dE|':>9}{'|<CI|MPS>|':>14}{'E_full':>16}{'trunc err':>11}"
-    )
+    print(f"{'case':18}{'dropped':>8}{'E_dmrg':>16}{'E_trunc':>16}{'|dE|':>9}"
+          f"{'|d<H>|':>9}{'E_casci':>16}{'|dE|':>9}{'|<CI|MPS>|':>14}{'E_full':>16}{'trunc err':>11}")
     print("-" * 142)
     bad = 0
     for label, ham, (na, nb) in cases():
         h1, g, core = integrals(ham)
-        _, wf = dmrg.run(ham, na, nb)  # DMRG on the truncated H
-        res = dmrg.last_result  # its MPS
+        res = run_dmrg(ham, na, nb, maxstates=256, sweeps=8)
         ham_t = truncated_hamiltonian(ham)
-        assert np.array_equal(integrals(ham_t)[1], truncate(g))
 
-        Ht, index = dense_hamiltonian(h1, truncate(g), na, nb)
+        Ht, index = dense_hamiltonian(h1, g, na, nb)
         e_trunc = np.linalg.eigvalsh(Ht)[0] + core
 
         psi = np.zeros(len(index))
@@ -173,41 +128,17 @@ def main():
 
         e_ci, wf_ci = casci.run(ham_t, na, nb)
         e_full, _ = casci.run(ham, na, nb)
-        ci = dict(
-            zip(
-                (d.to_string() for d in wf_ci.get_active_determinants()),
-                np.ravel(wf_ci.get_coefficients()),
-            )
-        )
-        ov = abs(
-            sum(
-                ci.get(d.to_string(), 0.0) * c
-                for d, c in zip(
-                    wf.get_active_determinants(), np.ravel(wf.get_coefficients())
-                )
-            )
-        )
+        ov = abs(complex(res.wavefunction.overlap(wf_ci)))     # QDK's MPSContainer overlap
 
-        ok = (
-            abs(res.energy - e_trunc) < 1e-8
-            and abs(e_mps - res.energy) < 1e-8
-            and abs(res.energy - e_ci) < 1e-7
-            and ov > 1 - 1e-6
-        )
+        ok = (abs(res.energy - e_trunc) < 1e-8 and abs(e_mps - res.energy) < 1e-8
+              and abs(res.energy - e_ci) < 1e-7 and ov > 1 - 1e-6)
         bad += not ok
-        print(
-            f"{label:18}{len(res.dropped):>8}{res.energy:16.10f}{e_trunc:16.10f}"
-            f"{abs(res.energy - e_trunc):9.1e}{abs(e_mps - res.energy):9.1e}"
-            f"{e_ci:16.10f}{abs(res.energy - e_ci):9.1e}{ov:14.10f}"
-            f"{e_full:16.10f}{res.energy - e_full:11.2e}"
-            + ("" if ok else "  <-- MISMATCH")
-        )
+        print(f"{label:18}{len(res.dropped):>8}{res.energy:16.10f}{e_trunc:16.10f}"
+              f"{abs(res.energy - e_trunc):9.1e}{abs(e_mps - res.energy):9.1e}"
+              f"{e_ci:16.10f}{abs(res.energy - e_ci):9.1e}{ov:14.10f}"
+              f"{e_full:16.10f}{res.energy - e_full:11.2e}" + ("" if ok else "  <-- MISMATCH"))
     print("-" * 142)
-    print(
-        "DMRG MPS = QDK CASCI ground state of the truncated H"
-        if not bad
-        else f"{bad} MISMATCH(ES)"
-    )
+    print("DMRG MPS = QDK CASCI ground state" if not bad else f"{bad} MISMATCH(ES)")
     return 1 if bad else 0
 
 

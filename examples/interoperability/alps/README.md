@@ -1,59 +1,68 @@
-# QDK/Chemistry → ALPS DMRG
+# QDK/Chemistry → ALPS DMRG → QDK MPS → circuit
 
-Hands a QDK molecular-orbital Hamiltonian to the [ALPS](https://github.com/ALPSim/ALPS) `dmrg` application and reads back the ground state as a matrix product state (MPS). Importing `qdk_alps_dmrg` registers `alps_dmrg` as a QDK multi-configuration calculator, used like QDK's own CASCI:
+Hands a QDK molecular-orbital Hamiltonian to the [ALPS](https://github.com/ALPSim/ALPS) `dmrg` application, without truncating it, and brings the ground state back into QDK as an `MPSContainer`. That MPS can then be loaded onto qubits with QDK's `matrix_product_state` state prep and used for time evolution.
 
 ```python
-import qdk_alps_dmrg                      # registers "alps_dmrg"
-from qdk_chemistry.algorithms import create
+from qdk_alps_dmrg import run_dmrg
 
-dmrg = create("multi_configuration_calculator", "alps_dmrg", max_states=256, sweeps=8)
-energy, wavefunction = dmrg.run(hamiltonian, n_alpha, n_beta)
-
-res = dmrg.last_result
-res.mps           # [A_0, ..., A_{L-1}], A_i[left bond, local state, right bond]
-res.site_basis    # Nup / Ndown of each local state, per site type
-res.dropped       # the (pq|rs) elements that were truncated
+res = run_dmrg(hamiltonian, n_alpha, n_beta, maxstates=128, sweeps=8)
+res.energy          # DMRG energy, core energy included
+res.wavefunction    # QDK Wavefunction(MPSContainer) on the Hamiltonian's orbitals
+res.mps             # raw ALPS tensors, A_i[left bond, local state, right bond]
 ```
 
-Settings: `max_states`, `sweeps`, `lanczos_tolerance` (default 1e-12), `dropped_terms` (`"drop"` or `"fold"`, see below), `orbital_order` (`"given"` or `"fiedler"`, see below). The returned `wavefunction` is the MPS expanded in determinants, so it suits small active spaces.
+`res.wavefunction` supports QDK's own `get_coefficient`, `norm`, `overlap` and JSON/HDF5 round trips, and goes straight into the state prep:
+
+```python
+from qdk_chemistry.algorithms import create
+from qdk_chemistry.data import AlgorithmRef
+
+circuit = create("state_prep", "matrix_product_state", rotation_bit_precision=10,
+                 unitary_synthesis=AlgorithmRef("circuit_mapper", "unitary_synthesis_block_sparse")
+                 ).run(res.wavefunction)
+```
 
 ## How the Hamiltonian is mapped
 
-Each MO is one ALPS site, by default in QDK's orbital order. With `orbital_order="fiedler"` the sites follow `fiedler_order(hamiltonian)`: orbitals sorted by the Fiedler vector of the exchange graph K<sub>pq</sub> = |(pq|qp)|, which puts strongly coupled orbitals next to each other on the DMRG chain. The returned wavefunction is always in QDK's orbital order. The lattice is built from the integrals:
+Each MO is one ALPS site, in QDK's orbital order. Nothing is dropped:
 
-- one vertex type per orbital, carrying h<sub>pp</sub> and (pp|pp);
-- one edge per orbital pair with a nonzero h<sub>pq</sub> or two-body element over exactly those two orbitals (density, exchange, pair hopping, correlated hopping), each edge its own bond type with numeric coefficients.
+- each orbital has its own site term, h<sub>pp</sub> n + (pp|pp) n<sub>↑</sub>n<sub>↓</sub>;
+- each orbital pair has its own bond term, holding h<sub>pq</sub> and every two-body element over exactly those two orbitals;
+- each set of 3 or 4 orbitals has an ALPS n-site term (`NSITETERM`) holding every two-body element over that set.
 
-Two-body elements over three or four distinct orbitals are **dropped** and listed in `res.dropped`. `truncated_hamiltonian(hamiltonian)` returns the same truncation as a QDK `Hamiltonian`, so QDK solvers can be run on exactly what DMRG solved.
+## How the MPS is handed to QDK
 
-With `dropped_terms="fold"` they are instead replaced by their Hartree-Fock mean field, which is one-body and so fits on the lattice; `folded_hamiltonian(hamiltonian, n_alpha, n_beta)` is the corresponding QDK `Hamiltonian`. Folding is most effective in localized orbitals (e.g. QDK's `qdk_pipek_mezey` localizer), where the dropped elements are small.
+The ALPS tensors are put in QDK's local basis order (0, ↑, ↓, ↑↓), then compressed:
+
+- a left-to-right QR sweep, then a right-to-left SVD in each particle-number sector, so every bond ends up at its exact Schmidt rank;
+- each site is stored block-sparse, blocked by the total particle number on its bonds;
+- the result is right-canonical with orthogonality center 0, which is what the state prep expects.
+
+Both steps matter for the state prep. Without them, Hubbard L=6 (3↑3↓, 10-bit rotations) never finished; with them it takes 46 s. Running `compression_report.py` produces the details (`ablation.py` makes the numbers it reads).
 
 ## Requirements
 
-- An ALPS `dmrg` with `SAVE_MPS` (branch `dmrg-save-mps-upstream` of [marcusr2ML/ALPS](https://github.com/marcusr2ML/ALPS)) that also includes [ALPSim/ALPS#221](https://github.com/ALPSim/ALPS/pull/221). Without #221, ALPS keeps 6 significant digits of every coupling.
-- `ALPS_BIN` pointing at the directory holding `dmrg` and `parameter2xml`, or both on `PATH`.
-- From a build tree rather than an install: `ALPS_XML_PATH=<ALPS source>/src/alps/resources`.
-- `h5py`; `qiskit` for `check_mps_qpe.py`.
-
-[`TESTING_GUIDE.pdf`](TESTING_GUIDE.pdf) walks through the ALPS build, the Python setup and both checks step by step, with expected output. [`QDK_ALPS_DMRG_DECK.pdf`](QDK_ALPS_DMRG_DECK.pdf) is a short slide overview of the pipeline and its results.
+- **qdk-chemistry** with `MPSContainer` and its sign convention ([microsoft/qdk-chemistry#814](https://github.com/microsoft/qdk-chemistry/pull/814)). The state-prep check and the examples also need [#540](https://github.com/microsoft/qdk-chemistry/pull/540) merged on top.
+- **ALPS** master (n-site terms #216/#263, full-precision couplings #221), built with `dmrg` and `parameter2xml`.
+- Environment:
+  - `ALPS_SOURCE`: the ALPS checkout (default `~/ALPS`).
+  - `ALPS_BIN`: its build's `bin` directory (default `$ALPS_SOURCE/build/bin`).
+- `h5py`; `qiskit-aer` and `matplotlib` for the examples.
 
 ## Checks
 
 ```bash
-export ALPS_BIN=<ALPS build>/bin ALPS_XML_PATH=<ALPS source>/src/alps/resources
-python check_dmrg_mps.py     # about 1 minute
-python check_mps_qpe.py      # about 22 minutes
-python check_dmrg_fold.py    # about 2 minutes
-python check_dmrg_order.py   # about 7 minutes
-python check_qpe_scaled.py   # about 2.5 hours
+export ALPS_SOURCE=<ALPS checkout> ALPS_BIN=<ALPS build>/bin
+python check_dmrg_mps.py        # DMRG energy and MPS vs dense ED and QDK CASCI
+python check_mps_container.py   # MPSContainer vs CASCI: overlap, coefficients, norm, JSON round trip
+python check_mps_state_prep.py  # #540 circuit reproduces the DMRG state (SSH L=4, 6; Hubbard L=6)
+python time_dmrg.py             # wall time: QDK CASCI vs ALPS dmrg
 ```
 
-For a Hubbard chain and STO-3G H<sub>4</sub>, LiH, H<sub>6</sub> and H<sub>8</sub>, [`check_dmrg_mps.py`](check_dmrg_mps.py) compares the DMRG energy and the saved MPS against dense exact diagonalization and QDK CASCI of the truncated Hamiltonian, and reports the truncation error against CASCI of the full Hamiltonian.
+The cases are a Hubbard chain and STO-3G H<sub>4</sub>, LiH, H<sub>6</sub> and H<sub>8</sub>, all with the full Hamiltonian.
 
-For STO-3G H<sub>4</sub> at two bond lengths, [`check_mps_qpe.py`](check_mps_qpe.py) prepares the MPS as a QDK circuit and runs iterative QPE with the full Jordan-Wigner Hamiltonian. The QPE energy matches QDK CASCI of the full Hamiltonian to within one phase bin, not the DMRG energy of the truncated one.
+## Examples
 
-[`check_dmrg_fold.py`](check_dmrg_fold.py) compares dropping and folding in canonical and Pipek-Mezey orbitals: the DMRG error against full CASCI and the overlap of the MPS with the full ground state.
-
-[`check_dmrg_order.py`](check_dmrg_order.py) runs H<sub>8</sub> and H<sub>10</sub> chains in canonical and Pipek-Mezey orbitals with both orders. Without truncation both reproduce CASCI with overlap 1; at MAXSTATES 16-32 in localized orbitals the Fiedler order cuts the DMRG error from 0.26-0.51 Eh to 3e-5-1.3e-3 Eh.
-
-[`check_qpe_scaled.py`](check_qpe_scaled.py) runs QPE on H<sub>λ</sub> = H<sub>trunc</sub> + λ·(3/4-orbital terms), λ = 0.1, from the MPS of H<sub>trunc</sub>: a nearby target with overlap ≈ 0.999, still several phase bins from the DMRG energy. Every run lands within one bin of CASCI(H<sub>λ</sub>) (14 bits, 2 Trotter divisions).
+- [`ssh_edge_release.py`](ssh_edge_release.py) runs an SSH–Hubbard chain (default L=12, 24 qubits). The DMRG ground state in a trap is loaded by the #540 circuit, the trap is released, and Trotter evolution is checked against exact propagation. In the topological phase, part of the density stays on the edge site; in the trivial phase it drains away.
+- [`release_from_trap.py`](release_from_trap.py) is the same release for a plain Hubbard chain.
+- [`pair_state_prep.py`](pair_state_prep.py) prepares a 1↑1↓ state directly from its L² amplitudes, used as the alternative prep (`SSH_PREP=pair`).

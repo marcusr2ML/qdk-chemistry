@@ -1,47 +1,33 @@
-# --------------------------------------------------------------------------------------------
-# Copyright (c) Microsoft Corporation. All rights reserved.
-# Licensed under the MIT License. See LICENSE.txt in the project root for license information.
-# --------------------------------------------------------------------------------------------
-
 """QDK MO Hamiltonian -> ALPS dmrg -> matrix product state.
 
-Importing this module registers ``alps_dmrg`` as a QDK multi-configuration
-calculator, used exactly like QDK's own CASCI:
-
-    import qdk_alps_dmrg
-    from qdk_chemistry.algorithms import create
-
-    dmrg = create("multi_configuration_calculator", "alps_dmrg", max_states=256)
-    energy, wavefunction = dmrg.run(hamiltonian, n_alpha, n_beta)
-
-    res = dmrg.last_result
+    from qdk_alps_dmrg import run_dmrg
+    res = run_dmrg(ham, n_alpha, n_beta, maxstates=64, sweeps=6)
+    res.energy          # DMRG energy, core energy included
+    res.wavefunction    # QDK Wavefunction(MPSContainer) on ham's orbitals
     res.mps             # [A_0, ..., A_{L-1}], A_i[left bond, local state, right bond]
-    res.site_basis      # {site type: {"Nup": [...], "Ndown": [...]}} per local state
-    res.dropped         # the (pq|rs) elements that were truncated
+    res.site_basis      # {"Nup": [...], "Ndown": [...]} per local state index
+    res.dropped         # always empty: the full Hamiltonian is solved
 
-Settings: ``max_states``, ``sweeps``, ``lanczos_tolerance``, ``dropped_terms``
-(``"drop"``, or ``"fold"`` for ``folded_hamiltonian``), ``orbital_order``
-(``"given"``, or ``"fiedler"`` for ``fiedler_order``).
+res.wavefunction is what QDK works with: get_coefficient(det), norm(),
+overlap(other) and to_hdf5_file/to_json, all from qdk-chemistry. It needs a
+qdk-chemistry with MPSContainer (#751) and its sign convention (#814).
 
-Each MO is one ALPS site, by default in the order QDK hands them in, so the
-MPS runs over the MOs. ``orbital_order="fiedler"`` puts strongly coupled
-orbitals next to each other on the DMRG chain instead; the returned
-Wavefunction is always in QDK's orbital order. The lattice is built from the
-integrals:
+Model (ALPS master with SAVE_MPS and n-site terms, ALPSim/ALPS#216, #263):
 
 * one vertex type per orbital, with SITETERM  h_pp n + (pp|pp) n_up n_down;
-* one edge per orbital pair with a nonzero h_pq or two-body element over
-  exactly those two orbitals (density, exchange, pair hopping, correlated
-  hopping), each its own bond type with a numeric BONDTERM;
-* elements over 3 or 4 distinct orbitals are DROPPED and listed in
-  ``res.dropped``. ``truncated_hamiltonian`` gives the same truncation as a
-  QDK Hamiltonian, so QDK's solvers can be run on what DMRG solved.
+* one edge type per orbital pair, with a numeric BONDTERM holding the
+  hopping h_pq and every two-body element over exactly those two orbitals
+  (density, exchange, pair hopping, correlated hopping);
+* one NSITE type per set of 3 or 4 distinct orbitals, with an NSITETERM
+  holding every two-body element over exactly that set. Nothing is dropped;
+  ``res.dropped`` is always empty.
 
-Needs an ALPS dmrg with SAVE_MPS (marcusr2ML/ALPS dmrg-save-mps-upstream) and
-the full-precision term substitution of ALPSim/ALPS#221; without the latter
-every coupling is cut to 6 significant digits. Binaries are looked up in
-$ALPS_BIN, then on PATH. Running from a build tree rather than an install
-also needs ALPS_XML_PATH=<ALPS source>/src/alps/resources.
+Orbital p is ALPS site p (0-based here, 1-based in the XML), so the MPS
+runs over the MO order QDK hands in.
+
+ALPS: $ALPS_SOURCE is an ALPS checkout (master: #216, #221 full-precision
+couplings, #263), $ALPS_BIN its build's bin directory (dmrg, parameter2xml).
+$ALPS_DMRG, $ALPS_PARAMETER2XML and $ALPS_XML_PATH override single paths.
 """
 
 from __future__ import annotations
@@ -49,41 +35,25 @@ from __future__ import annotations
 import os
 import shutil
 import subprocess
+import sys
 import tempfile
 from dataclasses import dataclass, field
 
 import h5py
 import numpy as np
 
-TOL = 1e-10
-ALPS_BIN = os.environ.get("ALPS_BIN", "")
-MODEL = "qdk dmrg fermion"
+ALPS_SOURCE = os.path.expanduser(os.environ.get("ALPS_SOURCE", "~/ALPS"))  # ALPS checkout
+ALPS_BIN = os.path.expanduser(os.environ.get("ALPS_BIN", os.path.join(ALPS_SOURCE, "build", "bin")))
+sys.path.insert(0, os.path.join(ALPS_SOURCE, "src", "alps", "model", "docs", "n_body_terms",
+                                "benchmarks", "casci"))
+from qdk2alps import _nsite_term, nsite_groups, parm_text  # noqa: E402
 
-# Spinful fermion site: the operators the generated terms use.
-FERMION_BASIS = """<SITEBASIS name="fermion">
-  <QUANTUMNUMBER name="Nup" min="0" max="1" type="fermionic"/>
-  <QUANTUMNUMBER name="Ndown" min="0" max="1" type="fermionic"/>
-  <OPERATOR name="c_down" matrixelement="1">
-    <CHANGE quantumnumber="Ndown" change="-1"/>
-  </OPERATOR>
-  <OPERATOR name="cdag_down" matrixelement="1">
-    <CHANGE quantumnumber="Ndown" change="1"/>
-  </OPERATOR>
-  <OPERATOR name="c_up" matrixelement="1">
-    <CHANGE quantumnumber="Nup" change="-1"/>
-  </OPERATOR>
-  <OPERATOR name="cdag_up" matrixelement="1">
-    <CHANGE quantumnumber="Nup" change="1"/>
-  </OPERATOR>
-  <OPERATOR name="n" matrixelement="Nup+Ndown"/>
-  <OPERATOR name="n_up" matrixelement="Nup"/>
-  <OPERATOR name="n_down" matrixelement="Ndown"/>
-</SITEBASIS>
-<BASIS name="fermion">
-  <SITEBASIS ref="fermion"/>
-  <CONSTRAINT quantumnumber="Nup" value="Nup_total"/>
-  <CONSTRAINT quantumnumber="Ndown" value="Ndown_total"/>
-</BASIS>"""
+TOL = 1e-10
+ALPS_DMRG = os.environ.get("ALPS_DMRG", os.path.join(ALPS_BIN, "dmrg"))
+ALPS_PARAMETER2XML = os.environ.get("ALPS_PARAMETER2XML", os.path.join(ALPS_BIN, "parameter2xml"))
+ALPS_XML_PATH = os.environ.get("ALPS_XML_PATH", os.path.join(ALPS_SOURCE, "src", "alps", "resources"))
+STOCK_MODELS = os.path.join(ALPS_XML_PATH, "models.xml")
+MODEL = "qdk dmrg fermion"
 
 
 @dataclass
@@ -94,189 +64,39 @@ class DmrgResult:
     site_type: list
     dropped: list = field(default_factory=list)
     workdir: str | None = None
-    order: list | None = None  # site i holds orbital order[i]; None = identity
-
-
-def _tool(name):
-    path = os.path.join(ALPS_BIN, name) if ALPS_BIN else ""
-    if path and os.path.isfile(path):
-        return path
-    found = shutil.which(name)
-    if found:
-        return found
-    raise FileNotFoundError(f"{name} not found in $ALPS_BIN ({ALPS_BIN!r}) or on PATH")
+    wavefunction: object = None     # qdk_chemistry.data.Wavefunction(MPSContainer)
 
 
 def integrals(ham):
     """(h1, g, E_core) for a restricted Hamiltonian, g in chemist's order."""
     if ham.has_orbitals() and not ham.get_orbitals().is_restricted():
-        raise NotImplementedError(
-            "unrestricted Hamiltonian: one set of couplings per spin only"
-        )
+        raise NotImplementedError("unrestricted Hamiltonian: one set of couplings per spin only")
     h1a, h1b = ham.get_one_body_integrals()
     h1 = np.asarray(h1a, dtype=float)
     if not np.allclose(h1, np.asarray(h1b, dtype=float), atol=TOL):
         raise NotImplementedError("alpha and beta one-body integrals differ")
     n = h1.shape[0]
-    g = (
-        np.asarray(ham.get_two_body_integrals()[0], dtype=float).reshape(n, n, n, n)
-        if ham.has_two_body_integrals()
-        else np.zeros((n,) * 4)
-    )
+    g = (np.asarray(ham.get_two_body_integrals()[0], dtype=float).reshape(n, n, n, n)
+         if ham.has_two_body_integrals() else np.zeros((n,) * 4))
     return h1, g, float(ham.get_core_energy())
 
 
-def orbital_groups(g, tol=TOL):
-    """Nonzero two-body elements grouped by the orbitals they touch.
-
-    {sorted tuple of >= 2 distinct orbitals: [(p, q, r, s, (pq|rs)), ...]};
-    on-site (pp|pp) is left to the site term.
-    """
-    groups: dict = {}
-    for p, q, r, s in np.array(np.nonzero(np.abs(g) > tol)).T:
-        p, q, r, s = int(p), int(q), int(r), int(s)
-        key = tuple(sorted({p, q, r, s}))
-        if len(key) > 1:
-            groups.setdefault(key, []).append((p, q, r, s, float(g[p, q, r, s])))
-    return groups
-
-
-def split_by_arity(g):
-    """Two-orbital groups (kept) and the 3/4-orbital elements (dropped)."""
-    groups = orbital_groups(g)
-    kept = {k: v for k, v in groups.items() if len(k) == 2}
-    dropped = [e for k, v in groups.items() if len(k) > 2 for e in v]
-    return kept, dropped
+def split_by_arity(ham, n):
+    """nsite_groups split into 2-orbital groups (bond terms) and 3/4 (n-site terms)."""
+    groups = nsite_groups(ham, n)
+    pairs = {k: v for k, v in groups.items() if len(k) == 2}
+    nsite = {k: v for k, v in groups.items() if len(k) > 2}
+    return pairs, nsite
 
 
 def truncated_hamiltonian(ham):
-    """The Hamiltonian dmrg actually sees, as a QDK Hamiltonian.
-
-    Same integrals with every (pq|rs) over 3 or 4 distinct orbitals zeroed, so
-    QDK's own solvers (CASCI, ...) can be run on exactly what DMRG solved.
-    """
-    h1, g, core = integrals(ham)
-    p, q, r, s = np.indices(g.shape)
-    distinct = (
-        (p != q).astype(int) + (r != p) * (r != q) + (s != p) * (s != q) * (s != r)
-    ) + 1
-    g = np.where(distinct > 2, 0.0, g)
-    return _rebuild(ham, h1, g, core)
-
-
-def _rebuild(ham, h1, g, core):
-    from qdk_chemistry.data import CanonicalFourCenterHamiltonianContainer, Hamiltonian
-
-    n = h1.shape[0]
-    fock = (
-        np.asarray(ham.get_inactive_fock_matrix()[0], dtype=float)
-        if ham.has_inactive_fock_matrix()
-        else np.zeros((n, n))
-    )
-    if fock.shape != (n, n):
-        fock = np.zeros((n, n))
-    return Hamiltonian(
-        CanonicalFourCenterHamiltonianContainer(
-            h1, g.reshape(-1), ham.get_orbitals(), core, fock
-        )
-    )
-
-
-def fiedler_order(ham):
-    """DMRG site order from the Fiedler vector of the exchange graph.
-
-    Orbitals are graph nodes with weights K_pq = |(pq|qp)|; sorting by the
-    Fiedler vector (eigenvector of the second-smallest eigenvalue of the graph
-    Laplacian) places strongly coupled orbitals close together on the chain,
-    which lowers the entanglement DMRG has to carry across each cut. The
-    vector's sign is free; the chain is oriented to run with QDK's order where
-    the two agree (canonical orbitals come back unchanged, not reversed).
-    """
-    _, g, _ = integrals(ham)
-    k = np.abs(np.einsum("pqqp->pq", g))
-    np.fill_diagonal(k, 0.0)
-    _, v = np.linalg.eigh(np.diag(k.sum(axis=1)) - k)
-    order = np.argsort(v[:, 1], kind="stable")
-    sites = np.arange(len(order))
-    if np.dot(order - sites.mean(), sites - sites.mean()) < 0:
-        order = order[::-1]
-    return [int(p) for p in order]
-
-
-def reordered_hamiltonian(ham, order):
-    """``ham`` with orbital ``order[i]`` moved to position i (integrals only)."""
-    h1, g, core = integrals(ham)
-    o = np.asarray(order)
-    return _rebuild(ham, h1[np.ix_(o, o)], g[np.ix_(o, o, o, o)], core)
-
-
-def rhf_density(h1, g, n_occ, max_iter=500, tol=1e-12):
-    """Closed-shell HF 1-RDM (spin-summed) in the Hamiltonian's own orbital basis."""
-    _, c = np.linalg.eigh(h1)
-    gamma = 2 * c[:, :n_occ] @ c[:, :n_occ].T
-    for _ in range(max_iter):
-        f = (
-            h1
-            + np.einsum("pqrs,rs->pq", g, gamma)
-            - 0.5 * np.einsum("psrq,rs->pq", g, gamma)
-        )
-        _, c = np.linalg.eigh(f)
-        new = 2 * c[:, :n_occ] @ c[:, :n_occ].T
-        if np.max(np.abs(new - gamma)) < tol:
-            return new
-        gamma = 0.5 * (gamma + new)
-    raise RuntimeError("RHF in the MO basis did not converge")
-
-
-def folded_hamiltonian(ham, n_alpha, n_beta):
-    """Truncated Hamiltonian with the dropped elements folded in at mean field.
-
-    The (pq|rs) over 3 or 4 distinct orbitals, D, are replaced by their
-    decoupling about the HF density gamma (spin-summed, in this basis):
-
-        F_pq = sum_rs D_pqrs gamma_rs - 1/2 sum_rs D_psrq gamma_rs
-        D   -> sum_pq F_pq E_pq - 1/2 sum_pq gamma_pq F_pq
-
-    One-body terms touch at most 2 orbitals, so DMRG takes the result as is,
-    and <HF|H_folded|HF> = <HF|H_full|HF>. Most effective in localized
-    orbitals, where D is small.
-    """
-    if n_alpha != n_beta:
-        raise NotImplementedError("folding is closed-shell only (n_alpha == n_beta)")
-    h1, g, core = integrals(ham)
-    g_trunc = np.asarray(integrals(truncated_hamiltonian(ham))[1])
-    d = g - g_trunc
-    gamma = rhf_density(h1, g, int(n_alpha))
-    f = np.einsum("pqrs,rs->pq", d, gamma) - 0.5 * np.einsum("psrq,rs->pq", d, gamma)
-    return _rebuild(ham, h1 + f, g_trunc, core - 0.5 * float(np.sum(gamma * f)))
-
-
-def _two_body_term(sites, elements):
-    """Two-body elements over ``sites`` as an ALPS term on roles r0, r1, ...
-
-    Chemist's notation:
-        H2 = 1/2 sum (pq|rs) c+_{p,sigma} c+_{r,tau} c_{s,tau} c_{q,sigma}.
-    """
-    role = {s: f"r{k}" for k, s in enumerate(sites)}
-    out = []
-    for p, q, r, s, v in elements:
-        c = 0.5 * v
-        for a in ("up", "down"):
-            for b in ("up", "down"):
-                if p == r and a == b:
-                    continue  # cdag cdag on one mode: zero
-                if q == s and a == b:
-                    continue
-                out.append(
-                    f"({c!r})*cdag_{a}({role[p]})*cdag_{b}({role[r]})"
-                    f"*c_{b}({role[s]})*c_{a}({role[q]})"
-                )
-    return "\n    + ".join(out)
+    """The Hamiltonian dmrg actually sees: ``ham`` itself, since nothing is dropped."""
+    return ham
 
 
 def _bond_term(p, q, h1, elements):
     """Numeric BONDTERM body on roles r0 = p, r1 = q."""
-    h1 = np.asarray(h1, dtype=float).tolist()  # plain floats: repr must parse in ALPS
+    h1 = np.asarray(h1, dtype=float).tolist()      # plain floats: repr must parse in ALPS
     out = []
     for a in ("up", "down"):
         if abs(h1[p][q]) > TOL:
@@ -284,59 +104,44 @@ def _bond_term(p, q, h1, elements):
         if abs(h1[q][p]) > TOL:
             out.append(f"({h1[q][p]!r})*cdag_{a}(r1)*c_{a}(r0)")
     if elements:
-        out.append(_two_body_term((p, q), elements))
+        out.append(_nsite_term((p, q), elements))
     return "\n    + ".join(out) if out else "0"
 
 
-def parm_text(params):
-    def fmt(v):
-        return f'"{v}"' if isinstance(v, str) else repr(v)
-
-    return "\n".join(f"{k}={fmt(v)}" for k, v in params.items()) + "\n"
-
-
 def write_inputs(ham, outdir, name="qdk-dmrg"):
-    """lattices.xml + models.xml for the truncated Hamiltonian.
+    """lattices.xml + models.xml for the full Hamiltonian.
 
-    Returns (params, dropped elements).
+    Returns (params, dropped elements), the latter always empty.
     """
     h1, g, _ = integrals(ham)
     n = h1.shape[0]
-    kept, dropped = split_by_arity(g)
+    kept, nsite = split_by_arity(ham, n)
 
-    pairs = sorted(
-        set(kept)
-        | {
-            (p, q)
-            for p in range(n)
-            for q in range(p + 1, n)
-            if abs(h1[p, q]) > TOL or abs(h1[q, p]) > TOL
-        }
-    )
+    pairs = sorted(set(kept) | {(p, q) for p in range(n) for q in range(p + 1, n)
+                                if abs(h1[p, q]) > TOL or abs(h1[q, p]) > TOL})
     lat = [f'<GRAPH name="{name}" vertices="{n}">']
     lat += [f'  <VERTEX id="{p + 1}" type="{p}"/>' for p in range(n)]
-    lat += [
-        f'  <EDGE type="{k}" source="{p + 1}" target="{q + 1}"/>'
-        for k, (p, q) in enumerate(pairs)
-    ]
+    lat += [f'  <EDGE type="{k}" source="{p + 1}" target="{q + 1}"/>'
+            for k, (p, q) in enumerate(pairs)]
+    lat += [f'  <NSITE type="{k}">' + "".join(f'<SITE id="{s + 1}"/>' for s in sites) + "</NSITE>"
+            for k, sites in enumerate(nsite)]
     lat.append("</GRAPH>")
 
-    terms = [
-        f'  <SITETERM type="{p}" site="i">\n    '
-        f"({float(h1[p, p])!r})*n(i) + ({float(g[p, p, p, p])!r})*n_up(i)*n_down(i)\n  </SITETERM>"
-        for p in range(n)
-    ]
-    terms += [
-        f'  <BONDTERM type="{k}" source="r0" target="r1">\n    '
-        + _bond_term(p, q, h1, kept.get((p, q), []))
-        + "\n  </BONDTERM>"
-        for k, (p, q) in enumerate(pairs)
-    ]
-    model = (
-        f'<HAMILTONIAN name="{MODEL}">\n  <BASIS ref="fermion"/>\n'
-        + "\n".join(terms)
-        + "\n</HAMILTONIAN>"
-    )
+    terms = [f'  <SITETERM type="{p}" site="i">\n    '
+             f'({float(h1[p, p])!r})*n(i) + ({float(g[p, p, p, p])!r})*n_up(i)*n_down(i)\n  </SITETERM>'
+             for p in range(n)]
+    terms += [f'  <BONDTERM type="{k}" source="r0" target="r1">\n    '
+              + _bond_term(p, q, h1, kept.get((p, q), [])) + "\n  </BONDTERM>"
+              for k, (p, q) in enumerate(pairs)]
+    terms += [f'  <NSITETERM type="{k}" sites="{" ".join(f"r{j}" for j in range(len(sites)))}">\n    '
+              + _nsite_term(sites, elements) + "\n  </NSITETERM>"
+              for k, (sites, elements) in enumerate(nsite.items())]
+    model = (f'<HAMILTONIAN name="{MODEL}">\n  <BASIS ref="fermion"/>\n'
+             + "\n".join(terms) + "\n</HAMILTONIAN>")
+
+    with open(STOCK_MODELS) as fh:
+        body = fh.read()
+    body = body[body.index("<MODELS>") + len("<MODELS>"):body.rindex("</MODELS>")]
 
     os.makedirs(outdir, exist_ok=True)
     lat_path = os.path.join(outdir, "lattices.xml")
@@ -344,125 +149,63 @@ def write_inputs(ham, outdir, name="qdk-dmrg"):
     with open(lat_path, "w") as fh:
         fh.write("<LATTICES>\n" + "\n".join(lat) + "\n</LATTICES>\n")
     with open(mod_path, "w") as fh:
-        fh.write("<MODELS>\n" + FERMION_BASIS + "\n" + model + "\n</MODELS>\n")
-    params = {
-        "LATTICE_LIBRARY": lat_path,
-        "LATTICE": name,
-        "MODEL_LIBRARY": mod_path,
-        "MODEL": MODEL,
-    }
-    return params, dropped
+        fh.write("<MODELS>\n" + body + "\n" + model + "\n</MODELS>\n")
+    params = {"LATTICE_LIBRARY": lat_path, "LATTICE": name,
+              "MODEL_LIBRARY": mod_path, "MODEL": MODEL}
+    return params, []
 
 
-def run_dmrg(
-    ham,
-    n_alpha,
-    n_beta,
-    maxstates=64,
-    sweeps=6,
-    workdir=None,
-    keep=False,
-    lanczos_tol=1e-12,
-    extra=None,
-    order=None,
-):
-    """Run ALPS dmrg with SAVE_MPS on the truncated Hamiltonian.
+def run_dmrg(ham, n_alpha, n_beta, maxstates=64, sweeps=6, workdir=None, keep=False,
+             lanczos_tol=1e-12, extra=None):
+    """Run ALPS dmrg with SAVE_MPS on the full Hamiltonian.
 
     ``lanczos_tol`` replaces dmtk's default of 1e-7, which leaves ~1e-9 Eh in
     the energy of small systems. ``extra`` adds further ALPS parameters.
-    ``order`` puts orbital ``order[i]`` on DMRG site i (e.g. ``fiedler_order``);
-    ``res.dropped`` stays in QDK's orbital indices.
     """
     tmp = workdir or tempfile.mkdtemp(prefix="alps_dmrg_")
-    if order is not None:
-        order = [int(p) for p in order]
-        if sorted(order) != list(range(len(order))):
-            raise ValueError(f"order must be a permutation of the orbitals: {order}")
     try:
-        params, dropped = write_inputs(
-            ham if order is None else reordered_hamiltonian(ham, order), tmp
-        )
-        if order is not None:
-            dropped = [
-                (order[p], order[q], order[r], order[s], v) for p, q, r, s, v in dropped
-            ]
+        params, dropped = write_inputs(ham, tmp)
         n = int(np.asarray(ham.get_one_body_integrals()[0]).shape[0])
         if n < 4:
             raise ValueError("SAVE_MPS needs at least 4 orbitals")
         os.makedirs(os.path.join(tmp, "tmp"), exist_ok=True)
-        params.update(
-            {
-                "CONSERVED_QUANTUMNUMBERS": "Nup,Ndown",
-                "Nup_total": int(n_alpha),
-                "Ndown_total": int(n_beta),
-                "NUMBER_EIGENVALUES": 1,
-                "SAVE_MPS": 1,
-                "TEMP_DIRECTORY": os.path.join(tmp, "tmp"),
-                "SWEEPS": int(sweeps),
-                "MAXSTATES": int(maxstates),
-                "LANCZOS_TOLERANCE": float(lanczos_tol),
-            }
-        )
+        params.update({"CONSERVED_QUANTUMNUMBERS": "Nup,Ndown",
+                       "Nup_total": int(n_alpha), "Ndown_total": int(n_beta),
+                       "NUMBER_EIGENVALUES": 1, "SAVE_MPS": 1,
+                       "TEMP_DIRECTORY": os.path.join(tmp, "tmp"),
+                       "SWEEPS": int(sweeps), "MAXSTATES": int(maxstates),
+                       "LANCZOS_TOLERANCE": float(lanczos_tol)})
         params.update(extra or {})
         with open(os.path.join(tmp, "parm"), "w") as fh:
             fh.write(parm_text(params) + "{ }\n")
 
-        p2x = subprocess.run(
-            [_tool("parameter2xml"), "parm"],
-            cwd=tmp,
-            capture_output=True,
-            text=True,
-            check=False,
-        )
-        if p2x.returncode:
-            raise RuntimeError(
-                f"parameter2xml failed: {(p2x.stdout + p2x.stderr).strip()}"
-            )
-        proc = subprocess.run(
-            [_tool("dmrg"), "--write-xml", "parm.in.xml"],
-            cwd=tmp,
-            capture_output=True,
-            text=True,
-            check=False,
-        )
+        env = dict(os.environ, ALPS_XML_PATH=ALPS_XML_PATH)
+        subprocess.run([ALPS_PARAMETER2XML, "parm"], cwd=tmp, env=env,
+                       check=True, capture_output=True)
+        proc = subprocess.run([ALPS_DMRG, "--write-xml", "parm.in.xml"], cwd=tmp, env=env,
+                              capture_output=True, text=True)
         with open(os.path.join(tmp, "dmrg.log"), "w") as fh:
             fh.write(proc.stdout + proc.stderr)
         # dmrg exits 0 when it rejects the task files; the missing h5 is the signal
-        if proc.returncode or not os.path.exists(
-            os.path.join(tmp, "parm.task1.out.h5")
-        ):
+        if proc.returncode or not os.path.exists(os.path.join(tmp, "parm.task1.out.h5")):
             raise RuntimeError(f"dmrg failed ({proc.returncode}); see {tmp}/dmrg.log")
 
         with h5py.File(os.path.join(tmp, "parm.task1.out.h5"), "r") as f:
             if "mps" not in f:
-                raise RuntimeError(
-                    "no /mps in the result; is this dmrg built with SAVE_MPS?"
-                )
+                raise RuntimeError("no /mps in the result; is this dmrg built with SAVE_MPS?")
             energy = float(np.ravel(f["spectrum/results/Energy/mean/value"][()])[0])
             m = f["mps"]
-            mps = [
-                np.asarray(m[f"tensors/{i}/values"]).reshape(
-                    tuple(m[f"tensors/{i}/shape"])
-                )
-                for i in range(int(m["length"][()]))
-            ]
+            mps = [np.asarray(m[f"tensors/{i}/values"]).reshape(tuple(m[f"tensors/{i}/shape"]))
+                   for i in range(int(m["length"][()]))]
             site_type = [int(t) for t in m["site_type"]]
-            site_basis = {
-                int(t): {
-                    q: np.asarray(m[f"site_basis/{t}/{q}"])
-                    for q in m[f"site_basis/{t}"]
-                }
-                for t in m["site_basis"]
-            }
-        return DmrgResult(
-            energy + float(ham.get_core_energy()),
-            mps,
-            site_basis,
-            site_type,
-            dropped,
-            tmp if keep else None,
-            order,
-        )
+            site_basis = {int(t): {q: np.asarray(m[f"site_basis/{t}/{q}"])
+                                   for q in m[f"site_basis/{t}"]}
+                          for t in m["site_basis"]}
+        res = DmrgResult(energy + float(ham.get_core_energy()), mps, site_basis,
+                         site_type, dropped, tmp if keep else None)
+        # ham's own Orbitals object: QDK's overlap() matches orbitals by pointer
+        res.wavefunction = mps_to_wavefunction(res, ham.get_orbitals(), n_alpha, n_beta)
+        return res
     finally:
         if not keep and workdir is None:
             shutil.rmtree(tmp, ignore_errors=True)
@@ -487,155 +230,165 @@ def mps_to_dense(res):
     return out
 
 
-def blocked_sign(occ):
-    """Sign relating QDK's blocked mode order to ALPS's site-major one.
+# ---------------------------------------------------- MPS -> QDK MPSContainer
+#
+# The ALPS tensors go in unchanged: ALPS orders modes by site, up before down
+# within a site, and its |2> is c+_up c+_down |0>, which is the chain-ordered
+# product basis MPSContainer defines (#814); get_coefficient() applies the sign
+# to QDK's all-alpha-then-all-beta determinants. ALPS's local state order (for
+# the fermion basis (0, d, u, 2)) comes from res.site_basis and is permuted to
+# ('0', 'u', 'd', '2'). Chain site p = orbital p. Each site is
+# blocked by the total particle number of its bond states (see _site).
 
-    QDK orders all alpha modes then all beta; moving a beta operator past
-    every alpha operator on a higher orbital costs one transposition each.
+_OCC = {(0, 0): "0", (1, 0): "u", (0, 1): "d", (1, 1): "2"}
+
+
+def _physical_basis(basis):
+    from qdk_chemistry.data import Configuration
+    nup, ndn = np.asarray(basis["Nup"]), np.asarray(basis["Ndown"])
+    return [Configuration.from_spin_half_string(_OCC[(int(u), int(d))]) for u, d in zip(nup, ndn)]
+
+
+def _site(values, left_q, right_q, physical_basis, n_max):
+    """MPSSite blocked by total particle number N of the bond states.
+
+    left_q / right_q are the (N_up, N_dn) of each bond state, contiguous in N.
+    Blocks are labeled by N only: QDK's spin axis admits 2Ms of one parity only
+    (spin(two_s) has 2Ms = -two_s, ..., two_s in steps of 2), so the
+    (N_up, N_dn) labels of a bond, which mix parities, cannot be stored. Zeros
+    between Ms sectors inside an N block stay exact zeros.
     """
-    alpha = [i for i, c in enumerate(occ) if c in "u2"]
-    beta = [i for i, c in enumerate(occ) if c in "d2"]
-    return (-1) ** sum(sum(1 for a in alpha if a > b) for b in beta)
+    from qdk_chemistry.data import MPSSite
+    from qdk_chemistry.data import symmetry as sym
+    prod = sym.SymmetryProduct([sym.axes.particle_number(n_max)])
+    lab = {n: sym.SymmetryLabel([sym.axes.particle_number_value(n)]) for n in range(n_max + 1)}
+    phys_n = [sum(_QN[c]) for c in _QDK_ORDER]
+    slots = [[sum(q) for q in left_q], phys_n, [sum(q) for q in right_q]]
+    orders = [list(dict.fromkeys(ns)) for ns in slots]
+    idx = [{n: [i for i, x in enumerate(ns) if x == n] for n in order} for ns, order in zip(slots, orders)]
+    extents = [{lab[n]: len(idx[k][n]) for n in orders[k]} for k in range(3)]
+    blocks = []
+    for nl in orders[0]:
+        for npy in orders[1]:
+            nr = nl - npy
+            if nr not in idx[2]:
+                continue
+            b = values[np.ix_(idx[0][nl], idx[1][npy], idx[2][nr])]
+            if np.any(b):
+                blocks.append(((lab[nl], lab[npy], lab[nr]),
+                               np.ascontiguousarray(b).reshape(b.shape[0] * b.shape[1], b.shape[2])))
+    kind = (sym.SymmetryBlockedTensorRank3Complex if np.iscomplexobj(values)
+            else sym.SymmetryBlockedTensorRank3)
+    tensor = kind([prod] * 3, extents, blocks)
+    return MPSSite(tensor, *[[lab[n] for n in o] for o in orders], physical_basis)
 
 
-def site_to_qdk(occ, order=None):
-    """(QDK occupation string, sign) for one ALPS configuration.
+def _particle_count(orbitals, n_alpha, n_beta):
+    """Active counts blocked as QDK's own containers block them.
 
-    ``occ`` = (nup_0, ndn_0, nup_1, ...) per DMRG site, site i holding orbital
-    ``order[i]``. ALPS orders creation operators site-major (up, down per
-    site); QDK orders all alpha then all beta, each by orbital index. The sign
-    is the parity of that reordering; with ``order=None`` it is
-    ``blocked_sign``.
+    Spin-carrying orbitals take alpha/beta blocks on a NON-equivalent spin axis
+    (as WavefunctionContainer::_make_particle_count); the orbitals' own,
+    equivalent axis is refused for restricted orbitals ("must share block
+    storage"). Spinless orbitals take one trivial block.
     """
-    n = len(occ) // 2
-    order = list(range(n)) if order is None else order
-    chars = ["0"] * n
-    keys = []  # QDK mode index of each occupied mode, in ALPS order
-    for i in range(n):
-        up, dn = occ[2 * i], occ[2 * i + 1]
-        chars[order[i]] = {(0, 0): "0", (1, 0): "u", (0, 1): "d", (1, 1): "2"}[(up, dn)]
-        keys += [order[i]] * up + [n + order[i]] * dn
-    inversions = sum(
-        1
-        for a in range(len(keys))
-        for b in range(a + 1, len(keys))
-        if keys[a] > keys[b]
-    )
-    return "".join(chars), (-1) ** inversions
+    from qdk_chemistry.data import symmetry as sym
+    syms = orbitals.symmetries()
+    if syms is not None and "spin" in repr(syms):
+        prod = sym.SymmetryProduct([sym.axes.spin(1, False)])
+        a, b = sym.SymmetryLabel([sym.axes.alpha()]), sym.SymmetryLabel([sym.axes.beta()])
+        return sym.SymmetryBlockedScalarCount([prod], [((a,), int(n_alpha)), ((b,), int(n_beta))])
+    return sym.SymmetryBlockedScalarCount([sym.SymmetryProduct([])],
+                                          [((sym.SymmetryLabel([]),), int(n_alpha + n_beta))])
 
 
-def mps_to_wavefunction(res, orbitals, cutoff=1e-12):
-    """MPS -> QDK Wavefunction (determinant expansion), for small L."""
-    from qdk_chemistry.data import Configuration, StateVectorContainer, Wavefunction
-
-    dets, coeffs = [], []
-    for occ, c in mps_to_dense(res).items():
-        if abs(c) < cutoff:
-            continue
-        s, sign = site_to_qdk(occ, res.order)
-        dets.append(Configuration.from_spin_half_string(s))
-        coeffs.append(sign * c)
-    vec = np.asarray(coeffs)
-    vec /= np.linalg.norm(vec)
-    if vec[int(np.argmax(np.abs(vec)))] < 0:
-        vec = -vec
-    return Wavefunction(StateVectorContainer(vec.reshape(-1, 1), dets, orbitals))
+_QDK_ORDER = ("0", "u", "d", "2")       # physical order QDK's MPS state prep (#540) requires
 
 
-# ------------------------------------------------------------ QDK registration
-
-from qdk_chemistry.algorithms import (
-    MultiConfigurationCalculator,
-    available,
-    register,
-)
-from qdk_chemistry.data import Settings
+def _to_qdk_order(A, basis):
+    """Permute the physical index of A from ALPS's local order to ('0', 'u', 'd', '2')."""
+    labels = [_OCC[(int(u), int(d))] for u, d in zip(basis["Nup"], basis["Ndown"])]
+    return A[:, [labels.index(s) for s in _QDK_ORDER], :]
 
 
-class AlpsDmrgSettings(Settings):
-    """Settings for the ``alps_dmrg`` multi-configuration calculator."""
-
-    def __init__(self):
-        super().__init__()
-        self._set_default(
-            "max_states", "int", 256, "DMRG states kept per block (ALPS MAXSTATES)."
-        )
-        self._set_default(
-            "sweeps", "int", 8, "Number of finite-system sweeps (ALPS SWEEPS)."
-        )
-        self._set_default(
-            "lanczos_tolerance",
-            "double",
-            1e-12,
-            "Eigensolver tolerance; ALPS's own default of 1e-7 leaves ~1e-9 Eh on small systems.",
-        )
-        self._set_default(
-            "dropped_terms",
-            "string",
-            "drop",
-            "3/4-orbital (pq|rs): 'drop' deletes them, 'fold' adds their HF "
-            "mean field as one-body terms (see folded_hamiltonian).",
-        )
-        self._set_default(
-            "orbital_order",
-            "string",
-            "given",
-            "DMRG site order: 'given' keeps QDK's orbital order, 'fiedler' "
-            "puts strongly coupled orbitals together (see fiedler_order).",
-        )
+_QN = {"0": (0, 0), "u": (1, 0), "d": (0, 1), "2": (1, 1)}
 
 
-class AlpsDmrgCalculator(MultiConfigurationCalculator):
-    """ALPS dmrg behind QDK's MultiConfigurationCalculator interface.
+def right_canonical(tensors, rel_cutoff=1e-13):
+    """Right-canonical MPS with the orthogonality center (and the norm) on site 0.
 
-    Solves the truncated Hamiltonian (see ``run_dmrg``) and returns the MPS as
-    a determinant-expansion Wavefunction, so it suits small active spaces. The
-    MPS itself is kept on ``last_result``.
+    One right-to-left sweep, with one SVD per (N_up, N_dn) sector of each site's
+    (physical, right) columns, so every new bond state has definite (N_up, N_dn)
+    and symmetry-forbidden entries stay exactly zero. Only singular values below
+    rel_cutoff * max are dropped: numerical zeros, e.g. ALPS's bonds padded up
+    to MAXSTATES. Tensors are in ('0', 'u', 'd', '2') order. Returns the
+    tensors and, per site, the (N_up, N_dn) of its left and right bond states,
+    contiguous in N.
     """
+    out = [np.asarray(A, float) for A in tensors]
+    # Left-canonical first, so the sweep below sees an orthonormal left block and
+    # its per-sector singular values are the Schmidt values: ALPS bonds carry
+    # states the left block never reaches (e.g. 16 where the Schmidt rank is 6).
+    for i in range(len(out) - 1):
+        left, phys, right = out[i].shape
+        Q, R = np.linalg.qr(out[i].reshape(left * phys, right))
+        out[i] = Q.reshape(left, phys, Q.shape[1])
+        out[i + 1] = np.einsum("ka,apb->kpb", R, out[i + 1])
+    phys_q = [_QN[c] for c in _QDK_ORDER]
+    right_q = [(0, 0)]
+    bonds = [None] * len(out)
+    for i in range(len(out) - 1, 0, -1):
+        left, phys, right = out[i].shape
+        M = out[i].reshape(left, phys * right)
+        col_q = [(phys_q[p][0] + q[0], phys_q[p][1] + q[1]) for p in range(phys) for q in right_q]
+        parts = []
+        for q in sorted(set(col_q), key=lambda q: (q[0] + q[1], q)):
+            cols = [c for c, x in enumerate(col_q) if x == q]
+            U, sv, Vh = np.linalg.svd(M[:, cols], full_matrices=False)
+            parts.append((q, cols, U, sv, Vh))
+        smax = max(p[3][0] for p in parts if p[3].size)
+        rows, us, new_q = [], [], []
+        for q, cols, U, sv, Vh in parts:
+            k = int(np.sum(sv > rel_cutoff * smax))
+            for j in range(k):
+                row = np.zeros(phys * right)
+                row[cols] = Vh[j]
+                rows.append(row)
+                us.append(U[:, j] * sv[j])
+                new_q.append(q)
+        bonds[i] = (new_q, right_q)
+        out[i] = np.array(rows).reshape(len(rows), phys, right)
+        out[i - 1] = np.einsum("apb,bk->apk", out[i - 1], np.array(us).T)
+        right_q = new_q
+    weight = {}
+    for p in range(out[0].shape[1]):
+        for r, q in enumerate(right_q):
+            t = (phys_q[p][0] + q[0], phys_q[p][1] + q[1])
+            weight[t] = weight.get(t, 0.0) + out[0][0, p, r] ** 2
+    total = max(weight, key=weight.get)
+    noise = sum(w for t, w in weight.items() if t != total) / weight[total]
+    if noise > 1e-20:
+        raise ValueError(f"MPS mixes particle-number sectors: weights {weight}")
+    for p in range(out[0].shape[1]):          # drop the round-off outside the sector
+        for r, q in enumerate(right_q):
+            if (phys_q[p][0] + q[0], phys_q[p][1] + q[1]) != total:
+                out[0][0, p, r] = 0.0
+    bonds[0] = ([total], right_q)
+    return out, bonds
 
-    def __init__(self):
-        super().__init__()
-        self._settings = AlpsDmrgSettings()
-        self.last_result: DmrgResult | None = None
 
-    def name(self) -> str:
-        return "alps_dmrg"
+def mps_to_wavefunction(res, orbitals, n_alpha=None, n_beta=None):
+    """ALPS MPS -> QDK Wavefunction(MPSContainer), any size.
 
-    def _run_impl(self, hamiltonian, n_active_alpha_electrons, n_active_beta_electrons):
-        mode = self._settings["dropped_terms"]
-        if mode not in ("drop", "fold"):
-            raise ValueError(f"dropped_terms must be 'drop' or 'fold', not {mode!r}")
-        ordering = self._settings["orbital_order"]
-        if ordering not in ("given", "fiedler"):
-            raise ValueError(
-                f"orbital_order must be 'given' or 'fiedler', not {ordering!r}"
-            )
-        solved = (
-            folded_hamiltonian(
-                hamiltonian, n_active_alpha_electrons, n_active_beta_electrons
-            )
-            if mode == "fold"
-            else hamiltonian
-        )
-        res = run_dmrg(
-            solved,
-            n_active_alpha_electrons,
-            n_active_beta_electrons,
-            maxstates=self._settings["max_states"],
-            sweeps=self._settings["sweeps"],
-            lanczos_tol=self._settings["lanczos_tolerance"],
-            order=fiedler_order(hamiltonian) if ordering == "fiedler" else None,
-        )
-        if mode == "fold":  # the folded elements, not dropped from the energy
-            res.dropped = split_by_arity(integrals(hamiltonian)[1])[1]
-        self.last_result = res
-        return res.energy, mps_to_wavefunction(res, hamiltonian.get_orbitals())
-
-
-def load() -> None:
-    """Register `alps_dmrg`. Idempotent; safe to call more than once."""
-    if "alps_dmrg" not in available("multi_configuration_calculator"):
-        register(lambda: AlpsDmrgCalculator())
-
-
-load()
+    Sites are put in the ('0', 'u', 'd', '2') physical order and right-canonical
+    form with center 0 (exact; see right_canonical), which is what QDK's
+    "matrix_product_state" state prep takes. Pass the Hamiltonian's own orbitals
+    (overlap() matches them by pointer). With n_alpha and n_beta the container
+    carries active particle counts.
+    """
+    from qdk_chemistry.data import Configuration, MPSContainer, Wavefunction
+    basis = [Configuration.from_spin_half_string(s) for s in _QDK_ORDER]
+    tensors, bonds = right_canonical([_to_qdk_order(A, res.site_basis[res.site_type[i]])
+                                      for i, A in enumerate(res.mps)])
+    sites = [_site(A, lq, rq, basis, 2 * len(tensors)) for A, (lq, rq) in zip(tensors, bonds)]
+    counts = None if n_alpha is None else _particle_count(orbitals, n_alpha, n_beta)
+    return Wavefunction(MPSContainer(sites, orbitals, active_num_particles=counts, orthogonality_center=0))
